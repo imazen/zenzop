@@ -52,7 +52,7 @@ zenflate = { version = "0.4.1", default-features = false, features = ["simd", "a
 zenbench = { version = "0.1.12", features = ["criterion-compat"] }
 miniz_oxide = "0.9.1"
 proptest = "1.7.0"
-proptest-derive = "0.8.0"
+proptest-derive = "0.9.0"
 zopfli = "0.8.3"
 
 [[example]]
