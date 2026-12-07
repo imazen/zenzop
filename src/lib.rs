@@ -8,9 +8,9 @@
 //! improvements: precomputed cost tables, SIMD-accelerated match comparison, and a skip-hash
 //! optimization that eliminates redundant hash chain walks on cached iterations.
 //!
-//! With [`Options::enhanced`] enabled, zenzop applies ECT-derived optimizations — expanded
-//! precode search, multi-strategy Huffman tree selection, and enhanced parser diversification —
-//! to produce smaller output than standard Zopfli.
+//! With [`Options::enhanced`] enabled, zenzop uses expanded precode search and
+//! multiple Huffman tree strategies. It also refines the selected parse and
+//! considers an alternate block layout at high iteration counts.
 //!
 //! # Features
 //!
@@ -174,12 +174,11 @@ pub struct Options {
     ///
     /// Default value: [`BlockType::Dynamic`].
     pub block_type: BlockType,
-    /// Enable ECT-derived optimizations for smaller output.
+    /// Use additional compression strategies.
     ///
-    /// When `true`, applies expanded precode search (A1), multi-strategy
-    /// Huffman tree selection (A2), and enhanced parser diversification (A3).
-    /// This produces smaller DEFLATE output at the cost of byte-for-byte
-    /// parity with upstream C Zopfli.
+    /// When `true`, zenzop expands precode and Huffman tree search, refines the
+    /// selected parse, and compares block layouts at high iteration counts.
+    /// Use the default setting for upstream-compatible output.
     ///
     /// Default value: `false`.
     pub enhanced: bool,

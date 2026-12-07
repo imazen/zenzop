@@ -854,6 +854,16 @@ fn calculate_tree_size_with_scratch(
     enhanced: bool,
     scratch: &mut HuffmanScratch,
 ) -> usize {
+    calculate_tree_sizes(ll_lengths, d_lengths, enhanced, scratch).1
+}
+
+/// Return the standard and enabled-mode header costs from the same trials.
+fn calculate_tree_sizes(
+    ll_lengths: &[u32],
+    d_lengths: &[u32],
+    enhanced: bool,
+    scratch: &mut HuffmanScratch,
+) -> (usize, usize) {
     static TRUTH_TABLE: [(bool, bool, bool); 8] = [
         (false, false, false),
         (true, false, false),
@@ -868,6 +878,7 @@ fn calculate_tree_size_with_scratch(
     if enhanced {
         // Search all 32 combinations: (use_16, use_17, use_18, fuse_7, fuse_8)
         // fuse_7/fuse_8 are only meaningful when use_16 is true
+        let mut standard = usize::MAX;
         let mut best = usize::MAX;
         for &(use_16, use_17, use_18) in &TRUTH_TABLE {
             let fuse_options: &[(bool, bool)] = if use_16 {
@@ -879,14 +890,15 @@ fn calculate_tree_size_with_scratch(
                 let size = encode_tree_no_output_with_scratch(
                     ll_lengths, d_lengths, use_16, use_17, use_18, fuse_7, fuse_8, scratch,
                 );
-                if size < best {
-                    best = size;
+                if !fuse_7 && !fuse_8 {
+                    standard = standard.min(size);
                 }
+                best = best.min(size);
             }
         }
-        best
+        (standard, best)
     } else {
-        TRUTH_TABLE
+        let best = TRUTH_TABLE
             .iter()
             .map(|&(use_16, use_17, use_18)| {
                 encode_tree_no_output_with_scratch(
@@ -894,7 +906,8 @@ fn calculate_tree_size_with_scratch(
                 )
             })
             .min()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        (best, best)
     }
 }
 
@@ -1568,7 +1581,7 @@ pub(crate) fn calculate_block_cost_from_frequencies(
     d_counts: &[usize; ZOPFLI_NUM_D],
     enhanced: bool,
     scratch: &mut HuffmanScratch,
-) -> f64 {
+) -> (f64, f64) {
     let mut ll_lengths = [0u32; ZOPFLI_NUM_LL];
     let mut d_lengths = [0u32; ZOPFLI_NUM_D];
     length_limited_code_lengths_into(ll_counts, 15, scratch, &mut ll_lengths);
@@ -1581,15 +1594,15 @@ pub(crate) fn calculate_block_cost_from_frequencies(
                         d_c: &[usize; ZOPFLI_NUM_D],
                         max_bits: usize,
                         scratch: &mut HuffmanScratch|
-     -> (usize, [u32; ZOPFLI_NUM_LL], [u32; ZOPFLI_NUM_D]) {
+     -> (usize, usize) {
         let mut ll_lens = [0u32; ZOPFLI_NUM_LL];
         let mut d_lens = [0u32; ZOPFLI_NUM_D];
         length_limited_code_lengths_into(ll_c, max_bits, scratch, &mut ll_lens);
         length_limited_code_lengths_into(d_c, max_bits, scratch, &mut d_lens);
         patch_distance_codes_for_buggy_decoders(&mut d_lens[..]);
-        let tree = calculate_tree_size_with_scratch(&ll_lens, &d_lens, enhanced, scratch);
+        let (standard_tree, tree) = calculate_tree_sizes(&ll_lens, &d_lens, enhanced, scratch);
         let data = block_symbol_cost_from_counts(ll_counts, d_counts, &ll_lens, &d_lens);
-        (tree + data, ll_lens, d_lens)
+        (standard_tree + data, tree + data)
     };
 
     // Strategy A: Zopfli RLE at max_bits=15
@@ -1597,13 +1610,15 @@ pub(crate) fn calculate_block_cost_from_frequencies(
     let mut d_counts_a = *d_counts;
     optimize_huffman_for_rle(&mut ll_counts_a);
     optimize_huffman_for_rle(&mut d_counts_a);
-    let (cost_a, _ll_a, _d_a) = try_strategy(&ll_counts_a, &d_counts_a, 15, scratch);
+    let (standard_a, cost_a) = try_strategy(&ll_counts_a, &d_counts_a, 15, scratch);
 
     // Strategy C: raw counts (no RLE) at max_bits=15
-    let treesize_raw = calculate_tree_size_with_scratch(&ll_lengths, &d_lengths, enhanced, scratch);
+    let (standard_raw, treesize_raw) =
+        calculate_tree_sizes(&ll_lengths, &d_lengths, enhanced, scratch);
     let datasize_raw = block_symbol_cost_from_counts(ll_counts, d_counts, &ll_lengths, &d_lengths);
     let cost_raw = treesize_raw + datasize_raw;
 
+    let standard_cost = standard_a.min(standard_raw + datasize_raw);
     let mut best_cost = cost_a.min(cost_raw);
 
     if enhanced {
@@ -1612,7 +1627,7 @@ pub(crate) fn calculate_block_cost_from_frequencies(
         let mut d_counts_b = *d_counts;
         optimize_huffman_for_rle_brotli(&mut ll_counts_b);
         optimize_huffman_for_rle_brotli(&mut d_counts_b);
-        let (cost_b, _, _) = try_strategy(&ll_counts_b, &d_counts_b, 15, scratch);
+        let (_, cost_b) = try_strategy(&ll_counts_b, &d_counts_b, 15, scratch);
         if cost_b < best_cost {
             best_cost = cost_b;
         }
@@ -1628,7 +1643,7 @@ pub(crate) fn calculate_block_cost_from_frequencies(
 
         let mut prev_cost = best_cost;
         for max_bits in (9..=14).rev() {
-            let (cost, _, _) = try_strategy(&sweep_ll_c, &sweep_d_c, max_bits, scratch);
+            let (_, cost) = try_strategy(&sweep_ll_c, &sweep_d_c, max_bits, scratch);
             if cost < best_cost {
                 best_cost = cost;
             }
@@ -1639,7 +1654,7 @@ pub(crate) fn calculate_block_cost_from_frequencies(
         }
     }
 
-    best_cost as f64 + 3.0
+    (standard_cost as f64 + 3.0, best_cost as f64 + 3.0)
 }
 
 /// Compute block symbol cost from pre-computed counts and lengths.
@@ -1722,6 +1737,38 @@ fn add_all_blocks<W: Write>(
     )
 }
 
+/// Score the initial boundaries and the boundaries found on the optimized parse.
+fn choose_split_layout(
+    options: &Options,
+    lz77: &Lz77Store,
+    splitpoints: &mut Vec<usize>,
+    phase_two_cost: f64,
+    scratch: &mut HuffmanScratch,
+    stop: &dyn Stop,
+) -> Result<f64, Error> {
+    let mut alternative = Vec::with_capacity(splitpoints.len());
+    blocksplit_lz77(lz77, options.maximum_block_splits, &mut alternative, stop)
+        .map_err(stop_to_error)?;
+
+    let mut last = 0;
+    let mut alternate = 0.0;
+    for end in alternative
+        .iter()
+        .copied()
+        .chain(core::iter::once(lz77.size()))
+    {
+        alternate +=
+            calculate_block_size_auto_type_with_scratch(lz77, last, end, options.enhanced, scratch);
+        last = end;
+    }
+    if alternate < phase_two_cost {
+        *splitpoints = alternative;
+        Ok(alternate)
+    } else {
+        Ok(phase_two_cost)
+    }
+}
+
 fn blocksplit_attempt<W: Write>(
     options: &Options,
     final_block: bool,
@@ -1732,6 +1779,7 @@ fn blocksplit_attempt<W: Write>(
     stop: &dyn Stop,
 ) -> Result<bool, Error> {
     let mut totalcost = 0.0;
+    let mut standard_cost = 0.0;
     let mut lz77 = Lz77Store::with_capacity(inend - instart);
 
     /* byte coordinates rather than lz77 index */
@@ -1748,6 +1796,12 @@ fn blocksplit_attempt<W: Write>(
     .map_err(stop_to_error)?;
     let npoints = splitpoints_uncompressed.len();
     let mut splitpoints = Vec::with_capacity(npoints);
+    // With more than one split, the standard parse may offer better
+    // boundaries after encodable-cost selection. Reuse its DP passes.
+    let keep_standard =
+        options.enhanced && npoints > 1 && options.effective_iteration_count() >= 64;
+    let mut standard_layout =
+        keep_standard.then(|| (Lz77Store::new(), Vec::with_capacity(npoints)));
 
     // Build all block ranges: one per split point boundary, plus the final segment.
     let mut ranges = Vec::with_capacity(npoints + 1);
@@ -1761,111 +1815,98 @@ fn blocksplit_attempt<W: Write>(
     let mut scratch = HuffmanScratch::new();
     let mut fully_optimized = true;
 
-    // Parallel: compress all blocks, then concatenate.
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::prelude::*;
-        let results: Vec<(Lz77Store, bool)> = ranges
-            .par_iter()
-            .map(|&(start, end)| {
-                lz77_optimal(
-                    &mut ZopfliLongestMatchCache::new(end - start),
-                    in_data,
-                    start,
-                    end,
-                    options.effective_iteration_count(),
-                    options.effective_iterations_without_improvement(),
-                    options.enhanced,
-                    stop,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(stop_to_error)?;
-        for (i, (store, fo)) in results.iter().enumerate() {
-            check_cancelled(stop)?;
-            fully_optimized &= fo;
-            totalcost += calculate_block_size_auto_type_with_scratch(
-                store,
-                0,
-                store.size(),
-                options.enhanced,
-                &mut scratch,
-            );
-            debug_assert!(instart == inend || store.size() > 0);
-            for (&litlens, &pos) in store.litlens.iter().zip(store.pos.iter()) {
-                lz77.append_store_item(litlens, pos as usize);
-            }
-            if i < results.len() - 1 {
-                splitpoints.push(lz77.size());
-            }
+    let parse = |(start, end): (usize, usize)| {
+        lz77_optimal(
+            &mut ZopfliLongestMatchCache::new(end - start),
+            in_data,
+            start,
+            end,
+            options.effective_iteration_count(),
+            options.effective_iterations_without_improvement(),
+            options.enhanced,
+            keep_standard,
+            stop,
+        )
+        .map_err(stop_to_error)
+    };
+    let mut append = |i: usize, parsed: crate::squeeze::OptimalParses| -> Result<(), Error> {
+        check_cancelled(stop)?;
+        fully_optimized &= parsed.fully_optimized;
+        let store = parsed.best;
+        totalcost += calculate_block_size_auto_type_with_scratch(
+            &store,
+            0,
+            store.size(),
+            options.enhanced,
+            &mut scratch,
+        );
+        debug_assert!(instart == inend || store.size() > 0);
+        for (&item, &pos) in store.litlens.iter().zip(&store.pos) {
+            lz77.append_store_item(item, pos as usize);
         }
-    }
-
-    // Sequential: compress-then-drop keeps peak memory = 1 cache at a time.
-    #[cfg(not(feature = "parallel"))]
-    {
-        let nranges = ranges.len();
-        for (i, &(start, end)) in ranges.iter().enumerate() {
-            let (store, fo) = lz77_optimal(
-                &mut ZopfliLongestMatchCache::new(end - start),
-                in_data,
-                start,
-                end,
-                options.effective_iteration_count(),
-                options.effective_iterations_without_improvement(),
-                options.enhanced,
-                stop,
-            )
-            .map_err(stop_to_error)?;
-            check_cancelled(stop)?;
-            fully_optimized &= fo;
-            totalcost += calculate_block_size_auto_type_with_scratch(
+        if i + 1 < ranges.len() {
+            splitpoints.push(lz77.size());
+        }
+        if let (Some(store), Some((combined, points))) = (parsed.standard, &mut standard_layout) {
+            standard_cost += calculate_block_size_auto_type_with_scratch(
                 &store,
                 0,
                 store.size(),
                 options.enhanced,
                 &mut scratch,
             );
-            debug_assert!(instart == inend || store.size() > 0);
-            for (&litlens, &pos) in store.litlens.iter().zip(store.pos.iter()) {
-                lz77.append_store_item(litlens, pos as usize);
+            for (&item, &pos) in store.litlens.iter().zip(&store.pos) {
+                combined.append_store_item(item, pos as usize);
             }
-            if i < nranges - 1 {
-                splitpoints.push(lz77.size());
+            if i + 1 < ranges.len() {
+                points.push(combined.size());
             }
-            // store + cache dropped here — frees ~42MB per 1MB block
+        }
+        Ok(())
+    };
+
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        let results: Vec<_> = ranges
+            .par_iter()
+            .copied()
+            .map(parse)
+            .collect::<Result<_, _>>()?;
+        for (i, parsed) in results.into_iter().enumerate() {
+            append(i, parsed)?;
         }
     }
+    // Sequential compression drops the match cache before starting the next block.
+    #[cfg(not(feature = "parallel"))]
+    for (i, range) in ranges.iter().copied().enumerate() {
+        append(i, parse(range)?)?;
+    }
 
-    /* Second block splitting attempt */
     if npoints > 1 {
-        let mut splitpoints2 = Vec::with_capacity(splitpoints_uncompressed.len());
-        let mut totalcost2 = 0.0;
-
-        blocksplit_lz77(&lz77, options.maximum_block_splits, &mut splitpoints2, stop)
-            .map_err(stop_to_error)?;
-
-        let mut last = 0;
-        for &item in &splitpoints2 {
-            totalcost2 += calculate_block_size_auto_type_with_scratch(
-                &lz77,
-                last,
-                item,
-                options.enhanced,
-                &mut scratch,
-            );
-            last = item;
-        }
-        totalcost2 += calculate_block_size_auto_type_with_scratch(
+        let cost = choose_split_layout(
+            options,
             &lz77,
-            last,
-            lz77.size(),
-            options.enhanced,
+            &mut splitpoints,
+            totalcost,
             &mut scratch,
-        );
-
-        if totalcost2 < totalcost {
-            splitpoints = splitpoints2;
+            stop,
+        )?;
+        if let Some((standard, mut standard_points)) = standard_layout
+            && standard.litlens != lz77.litlens
+        {
+            let alternate = choose_split_layout(
+                options,
+                &standard,
+                &mut standard_points,
+                standard_cost,
+                &mut scratch,
+                stop,
+            )?;
+            if alternate < cost {
+                lz77 = standard;
+                splitpoints = standard_points;
+            }
         }
     }
 

@@ -15,7 +15,7 @@ A faster fork of the [Zopfli](https://github.com/google/zopfli) DEFLATE compress
 
 Zopfli is a well-known, battle-tested DEFLATE compressor that produces near-optimal output at the cost of speed. zenzop produces byte-identical output 1.2–2x faster through algorithmic improvements: precomputed cost tables, SIMD-accelerated match comparison, arena-based Huffman tree construction, pre-allocated stores, and a skip-hash optimization that eliminates redundant hash-chain walks on cached iterations.
 
-With `enhanced` mode enabled, zenzop applies optimizations derived from [ECT](https://github.com/fhanau/Efficient-Compression-Tool) — expanded precode search, multi-strategy Huffman tree selection, and enhanced parser diversification — to produce smaller output than standard Zopfli, trading away byte-for-byte parity with the C reference.
+With `enhanced` mode enabled, zenzop applies optimizations derived from [ECT](https://github.com/fhanau/Efficient-Compression-Tool) — expanded precode search and multi-strategy Huffman tree selection — to produce smaller output than standard Zopfli, trading away byte-for-byte parity with the C reference.
 
 **zenzop is compress-only.** Like Zopfli itself, it has no decompressor — the output is standard gzip/zlib/raw DEFLATE and decodes with any conforming decoder (e.g. [`flate2`](https://crates.io/crates/flate2), [`miniz_oxide`](https://crates.io/crates/miniz_oxide), or [zenflate](https://crates.io/crates/zenflate)'s decode side).
 
@@ -82,7 +82,7 @@ The effective iteration count is internally clamped to `Options::iteration_cap` 
 | Field | Type | Default | Effect |
 |-------|------|---------|--------|
 | `iteration_count` | `NonZeroU64` | `15` | Total LZ77 optimization passes. Higher = smaller output, slower. Raise (e.g. to `60`) for maximum ratio. |
-| `enhanced` | `bool` | `false` | Enable ECT-derived optimizations (smaller output, ~5% slower, drops byte-for-byte parity with C Zopfli). |
+| `enhanced` | `bool` | `false` | Search more Huffman trees and refine the selected parse. |
 | `iterations_without_improvement` | `NonZeroU64` | `u64::MAX` | Early-stop budget: bail after this many consecutive passes with no size improvement. Defaults to "never give up early". |
 | `maximum_block_splits` | `u16` | `15` | Maximum number of block splits (`0` = unlimited). |
 | `block_type` | `BlockType` | `BlockType::Dynamic` | DEFLATE block type; `Dynamic` auto-selects the smallest. |

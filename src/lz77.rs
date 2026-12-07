@@ -13,7 +13,7 @@ use crate::{
     },
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LitLen {
     Literal(u16),
     LengthDist(u16, u16),

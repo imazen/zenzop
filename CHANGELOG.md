@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+### Compression
+
+- Enhanced mode scores parses from the standard search trajectory with its
+  expanded Huffman search. The final refinement uses the winning parse's
+  frequencies. At 64 or more iterations, streams with multiple split points
+  can reuse the standard parse for an alternate block layout.
+
 ### Known issues
 - **`Dependabot Updates` has shown one failed run since 2026-04-22. Its error
   text is unrecoverable, but the trigger is identified and the condition is

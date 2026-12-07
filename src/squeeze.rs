@@ -245,10 +245,10 @@ impl SymbolStats {
 
         // Set symbol costs to integer code lengths
         for (i, &len) in ll_lengths.iter().enumerate() {
-            self.ll_symbols[i] = f64::from(len);
+            self.ll_symbols[i] = f64::from(if len == 0 { 15 } else { len });
         }
         for (i, &len) in d_lengths.iter().enumerate() {
-            self.d_symbols[i] = f64::from(len);
+            self.d_symbols[i] = f64::from(if len == 0 { 15 } else { len });
         }
     }
 }
@@ -611,6 +611,12 @@ pub fn lz77_optimal_fixed<C: Cache>(
     }
 }
 
+pub(super) struct OptimalParses {
+    pub best: Lz77Store,
+    pub standard: Option<Lz77Store>,
+    pub fully_optimized: bool,
+}
+
 /// Calculates lit/len and dist pairs for given data.
 /// If `instart` is larger than 0, it uses values before `instart` as starting
 /// dictionary.
@@ -623,8 +629,9 @@ pub fn lz77_optimal<C: Cache>(
     max_iterations: u64,
     max_iterations_without_improvement: u64,
     enhanced: bool,
+    keep_standard: bool,
     stop: &dyn Stop,
-) -> Result<(Lz77Store, bool), StopReason> {
+) -> Result<OptimalParses, StopReason> {
     /* Dist to get to here with smallest cost. */
     let blocksize = inend - instart;
     let mut currentstore = Lz77Store::with_capacity(blocksize);
@@ -642,6 +649,7 @@ pub fn lz77_optimal<C: Cache>(
     // Seed outputstore with the greedy result so that even zero completed
     // squeeze iterations returns valid output on budget exhaustion.
     outputstore.clone_from(&currentstore);
+    let mut standard = keep_standard.then(|| currentstore.clone());
     // Seed bestcost with enhanced cost model for consistent comparison
     let mut bestcost = calculate_block_size_dynamic_with_scratch(
         &currentstore,
@@ -650,6 +658,18 @@ pub fn lz77_optimal<C: Cache>(
         enhanced,
         &mut huffman_scratch,
     );
+
+    let mut standard_best = if enhanced {
+        calculate_block_size_dynamic_with_scratch(
+            &currentstore,
+            0,
+            currentstore.size(),
+            false,
+            &mut huffman_scratch,
+        )
+    } else {
+        bestcost
+    };
 
     let mut h = ZopfliHash::new();
     let mut costs = Vec::with_capacity(inend - instart + 1);
@@ -662,23 +682,10 @@ pub fn lz77_optimal<C: Cache>(
 
     let mut lastcost = 0.0;
     /* Try randomizing the costs a bit once the size stabilizes. */
-    let mut ran_state = if enhanced {
-        // Deterministic block-dependent seed for enhanced mode
-        let seed = (blocksize as u32).wrapping_mul(0x9E3779B9);
-        RanState {
-            m_w: seed.wrapping_add(1),
-            m_z: seed.wrapping_add(2),
-        }
-    } else {
-        RanState::new()
-    };
+    let mut ran_state = RanState::new();
     let mut lastrandomstep = u64::MAX;
 
     let mut fully_optimized = greedy_complete;
-
-    // Enhanced-mode state: limit diversification attempts and support checkpoint/restore
-    let mut diversification_attempts: u64 = 0;
-    let mut checkpoint: Option<SymbolStats> = None;
 
     /* Do regular deflate, then loop multiple shortest path runs, each time using
     the statistics of the previous run. */
@@ -694,13 +701,6 @@ pub fn lz77_optimal<C: Cache>(
                 fully_optimized = false;
                 break;
             }
-        }
-
-        // Enhanced: milestone RLE at specific iterations — convert beststats
-        // to Huffman code-length cost model for more accurate costs.
-        // Only trigger on longer runs where there's time to recover.
-        if enhanced && current_iteration == 29 {
-            stats.calculate_huffman_costs(&beststats, &mut huffman_scratch);
         }
 
         let cost_model = CostModel::from_stats(&stats);
@@ -748,7 +748,9 @@ pub fn lz77_optimal<C: Cache>(
                 break;
             }
         }
-        let cost = calculate_block_cost_from_frequencies(
+        // Keep the Zopfli search trajectory. Score the same candidates with
+        // the enhanced encoder when choosing the returned parse.
+        let (standard_cost, cost) = calculate_block_cost_from_frequencies(
             &ll_freq,
             &d_freq,
             enhanced,
@@ -756,24 +758,23 @@ pub fn lz77_optimal<C: Cache>(
         );
 
         if cost < bestcost {
-            iterations_without_improvement = 0;
-            // Build full store only on improvement (needed for block splitting later)
             outputstore.reset();
             outputstore.store_from_path(in_data, instart, &path_buf);
-            beststats = stats;
             bestcost = cost;
-
-            if enhanced {
-                // Save checkpoint on first improvement after diversification
-                if lastrandomstep != u64::MAX && checkpoint.is_none() {
-                    checkpoint = Some(beststats);
-                }
-            }
-
             debug!("Iteration {current_iteration}: {cost} bit");
         } else {
-            iterations_without_improvement += 1;
             trace!("Iteration {current_iteration}: {cost} bit");
+        }
+        if standard_cost < standard_best {
+            standard_best = standard_cost;
+            if let Some(store) = &mut standard {
+                store.reset();
+                store.store_from_path(in_data, instart, &path_buf);
+            }
+            beststats = stats;
+            iterations_without_improvement = 0;
+        } else {
+            iterations_without_improvement += 1;
             if iterations_without_improvement >= max_iterations_without_improvement {
                 break;
             }
@@ -791,8 +792,10 @@ pub fn lz77_optimal<C: Cache>(
                         break;
                     }
                 }
+                let mut selected_stats = SymbolStats::default();
+                selected_stats.get_statistics(&outputstore);
                 let mut ultra_stats = SymbolStats::default();
-                ultra_stats.calculate_huffman_costs(&beststats, &mut huffman_scratch);
+                ultra_stats.calculate_huffman_costs(&selected_stats, &mut huffman_scratch);
                 let cost_model = CostModel::from_stats(&ultra_stats);
                 match get_best_lengths(
                     lmc,
@@ -834,7 +837,7 @@ pub fn lz77_optimal<C: Cache>(
                         break;
                     }
                 }
-                let ultra_cost = calculate_block_cost_from_frequencies(
+                let (_, ultra_cost) = calculate_block_cost_from_frequencies(
                     &ultra_ll,
                     &ultra_d,
                     enhanced,
@@ -863,35 +866,17 @@ pub fn lz77_optimal<C: Cache>(
             stats = add_weighed_stat_freqs(&stats, 1.0, &laststats, 0.5);
             stats.calculate_entropy();
         }
-        if current_iteration > 5 && (cost - lastcost).abs() < f64::EPSILON {
-            if enhanced && diversification_attempts < 3 {
-                // Enhanced: limited diversification with checkpoint/restore
-                diversification_attempts += 1;
-                stats = beststats;
-                stats.randomize_stat_freqs(&mut ran_state);
-                stats.calculate_entropy();
-                lastrandomstep = current_iteration;
-            } else if enhanced && diversification_attempts >= 3 {
-                if let Some(cp) = checkpoint.take() {
-                    // Restore checkpoint for one final convergence attempt
-                    stats = cp;
-                    stats.calculate_entropy();
-                } else {
-                    // Same as original: keep diversifying
-                    stats = beststats;
-                    stats.randomize_stat_freqs(&mut ran_state);
-                    stats.calculate_entropy();
-                    lastrandomstep = current_iteration;
-                }
-            } else {
-                // Original Zopfli: unlimited diversification
-                stats = beststats;
-                stats.randomize_stat_freqs(&mut ran_state);
-                stats.calculate_entropy();
-                lastrandomstep = current_iteration;
-            }
+        if current_iteration > 5 && (standard_cost - lastcost).abs() < f64::EPSILON {
+            stats = beststats;
+            stats.randomize_stat_freqs(&mut ran_state);
+            stats.calculate_entropy();
+            lastrandomstep = current_iteration;
         }
-        lastcost = cost;
+        lastcost = standard_cost;
     }
-    Ok((outputstore, fully_optimized))
+    Ok(OptimalParses {
+        best: outputstore,
+        standard,
+        fully_optimized,
+    })
 }
