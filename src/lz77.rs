@@ -193,10 +193,22 @@ impl Lz77Store {
         let mut h = ZopfliHash::new();
 
         let arr = &in_data[..inend];
+        let mut stopped = false;
         h.warmup(arr, windowstart, inend);
 
-        for i in windowstart..instart {
-            h.update(arr, i);
+        let mut next_warmup_check = windowstart.saturating_add(STOP_WARMUP_STRIDE);
+        for wi in windowstart..instart {
+            h.update(arr, wi);
+            if wi >= next_warmup_check {
+                if let Err(reason) = stop.check() {
+                    stopped = true;
+                    if reason == StopReason::Cancelled {
+                        return Err(StopReason::Cancelled);
+                    }
+                    break;
+                }
+                next_warmup_check = wi.saturating_add(STOP_WARMUP_STRIDE);
+            }
         }
 
         let mut i = instart;
@@ -211,8 +223,7 @@ impl Lz77Store {
         let mut prev_match = 0;
         let mut prevlengthscore;
         let mut match_available = false;
-        let mut stopped = false;
-        while i < inend {
+        while !stopped && i < inend {
             if i >= next_check {
                 if let Err(reason) = stop.check() {
                     stopped = true;

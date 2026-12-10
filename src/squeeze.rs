@@ -53,33 +53,32 @@ fn get_cost_fixed(litlen: usize, dist: u16) -> f64 {
 }
 
 /// Precomputed cost lookup tables for the stat-based cost model.
-/// Eliminates per-symbol f64 math in the inner DP loop.
+/// Keeps full f64 precision (matching upstream Zopfli) while eliminating
+/// per-symbol symbol-lookup and conversion overhead in the inner DP loop.
 struct CostModel {
     /// Cost of literal byte i (entropy only).
-    ll_literal: [f32; 256],
+    ll_literal: [f64; 256],
     /// Cost of match length i (entropy + extra bits). Only indices 3..=258 are valid.
-    ll_length: [f32; ZOPFLI_MAX_MATCH + 1],
+    ll_length: [f64; ZOPFLI_MAX_MATCH + 1],
     /// Cost of distance symbol d (entropy + extra bits).
-    d_cost: [f32; ZOPFLI_NUM_D],
+    d_cost: [f64; ZOPFLI_NUM_D],
 }
 
 impl CostModel {
     fn from_stats(stats: &SymbolStats) -> Self {
-        let mut ll_literal = [0.0f32; 256];
-        for (i, cost) in ll_literal.iter_mut().enumerate() {
-            *cost = stats.ll_symbols[i] as f32;
-        }
+        let mut ll_literal = [0.0f64; 256];
+        ll_literal.copy_from_slice(&stats.ll_symbols[..256]);
 
-        let mut ll_length = [0.0f32; ZOPFLI_MAX_MATCH + 1];
+        let mut ll_length = [0.0f64; ZOPFLI_MAX_MATCH + 1];
         for (i, cost) in ll_length.iter_mut().enumerate().skip(3) {
             let lsym = get_length_symbol(i);
-            *cost = (stats.ll_symbols[lsym] + f64::from(get_length_symbol_extra_bits(lsym))) as f32;
+            *cost = stats.ll_symbols[lsym] + f64::from(get_length_symbol_extra_bits(lsym));
         }
 
-        let mut d_cost = [0.0f32; ZOPFLI_NUM_D];
+        let mut d_cost = [0.0f64; ZOPFLI_NUM_D];
         // Only 30 of 32 dist symbols are used in DEFLATE
         for (dsym, cost) in d_cost.iter_mut().enumerate().take(30) {
-            *cost = (stats.d_symbols[dsym] + f64::from(get_dist_symbol_extra_bits(dsym))) as f32;
+            *cost = stats.d_symbols[dsym] + f64::from(get_dist_symbol_extra_bits(dsym));
         }
 
         Self {
@@ -92,10 +91,9 @@ impl CostModel {
     #[inline(always)]
     fn cost(&self, litlen: usize, dist: u16) -> f64 {
         if dist == 0 {
-            f64::from(self.ll_literal[litlen])
+            self.ll_literal[litlen]
         } else {
-            f64::from(self.ll_length[litlen])
-                + f64::from(self.d_cost[get_dist_symbol(dist) as usize])
+            self.ll_length[litlen] + self.d_cost[get_dist_symbol(dist) as usize]
         }
     }
 }
@@ -330,6 +328,7 @@ fn get_best_lengths<F: Fn(usize, u16) -> f64, C: Cache>(
     length_array: &mut Vec<u16>,
     dist_array: &mut Vec<u16>,
     sublen: &mut Vec<u16>,
+    mut skip_starts: Option<&mut Vec<usize>>,
     skip_hash: bool,
     stop: &dyn Stop,
 ) -> Result<f64, StopReason> {
@@ -353,9 +352,12 @@ fn get_best_lengths<F: Fn(usize, u16) -> f64, C: Cache>(
 
     let arr = &in_data[..inend];
     if !skip_hash {
-        // Only iteration 0 needs full hash chain setup.
-        // On cached iterations (skip_hash=true), all match lookups return from
-        // cache — neither hash chains nor the `same` array are needed.
+        // Only iteration 0 (or non-complete-cache passes) needs full hash chain
+        // setup. Record long-run skip positions so cached iterations replay the
+        // exact same 258-byte jumps without consulting a stale hash table.
+        if let Some(starts) = skip_starts.as_deref_mut() {
+            starts.clear();
+        }
         h.reset();
         h.warmup(arr, windowstart, inend);
         let mut next_warmup_check = windowstart.saturating_add(STOP_WARMUP_STRIDE);
@@ -376,6 +378,7 @@ fn get_best_lengths<F: Fn(usize, u16) -> f64, C: Cache>(
     costs[0] = 0.0; /* Because it's the start. */
 
     let mut i = instart;
+    let mut skip_idx = 0usize;
     let mut leng;
     let mut next_check = instart.saturating_add(STOP_POS_STRIDE);
     let mut work = 0usize;
@@ -387,31 +390,50 @@ fn get_best_lengths<F: Fn(usize, u16) -> f64, C: Cache>(
             next_check = i.saturating_add(STOP_POS_STRIDE);
         }
         let mut j = i - instart; // Index in the costs array and length_array.
-        if !skip_hash {
+        if skip_hash {
+            // Replay the exact long-repetition 258-byte jumps recorded on the
+            // uncached pass; those skipped positions were never stored in `lmc`.
+            if skip_starts
+                .as_deref()
+                .and_then(|s| s.get(skip_idx).copied())
+                == Some(i)
+            {
+                skip_idx += 1;
+                let symbolcost = costmodel(ZOPFLI_MAX_MATCH, 1);
+                for _ in 0..ZOPFLI_MAX_MATCH {
+                    costs[j + ZOPFLI_MAX_MATCH] = costs[j] + symbolcost as f32;
+                    length_array[j + ZOPFLI_MAX_MATCH] = ZOPFLI_MAX_MATCH as u16;
+                    dist_array[j + ZOPFLI_MAX_MATCH] = 1;
+                    i += 1;
+                    j += 1;
+                }
+            }
+        } else {
             h.update(arr, i);
-        }
 
-        // If we're in a long repetition of the same character and have more than
-        // ZOPFLI_MAX_MATCH characters before and after our position.
-        // Skip this shortcut on cached iterations — `same` is not maintained.
-        if !skip_hash
-            && h.same[i & ZOPFLI_WINDOW_MASK] > ZOPFLI_MAX_MATCH as u16 * 2
-            && i > instart + ZOPFLI_MAX_MATCH + 1
-            && i + ZOPFLI_MAX_MATCH * 2 + 1 < inend
-            && h.same[(i - ZOPFLI_MAX_MATCH) & ZOPFLI_WINDOW_MASK] > ZOPFLI_MAX_MATCH as u16
-        {
-            let symbolcost = costmodel(ZOPFLI_MAX_MATCH, 1);
-            // Set the length to reach each one to ZOPFLI_MAX_MATCH, and the cost to
-            // the cost corresponding to that length. Doing this, we skip
-            // ZOPFLI_MAX_MATCH values to avoid calling ZopfliFindLongestMatch.
+            // If we're in a long repetition of the same character and have more than
+            // ZOPFLI_MAX_MATCH characters before and after our position.
+            if h.same[i & ZOPFLI_WINDOW_MASK] > ZOPFLI_MAX_MATCH as u16 * 2
+                && i > instart + ZOPFLI_MAX_MATCH + 1
+                && i + ZOPFLI_MAX_MATCH * 2 + 1 < inend
+                && h.same[(i - ZOPFLI_MAX_MATCH) & ZOPFLI_WINDOW_MASK] > ZOPFLI_MAX_MATCH as u16
+            {
+                if let Some(starts) = skip_starts.as_deref_mut() {
+                    starts.push(i);
+                }
+                let symbolcost = costmodel(ZOPFLI_MAX_MATCH, 1);
+                // Set the length to reach each one to ZOPFLI_MAX_MATCH, and the cost to
+                // the cost corresponding to that length. Doing this, we skip
+                // ZOPFLI_MAX_MATCH values to avoid calling ZopfliFindLongestMatch.
 
-            for _ in 0..ZOPFLI_MAX_MATCH {
-                costs[j + ZOPFLI_MAX_MATCH] = costs[j] + symbolcost as f32;
-                length_array[j + ZOPFLI_MAX_MATCH] = ZOPFLI_MAX_MATCH as u16;
-                dist_array[j + ZOPFLI_MAX_MATCH] = 1;
-                i += 1;
-                j += 1;
-                h.update(arr, i);
+                for _ in 0..ZOPFLI_MAX_MATCH {
+                    costs[j + ZOPFLI_MAX_MATCH] = costs[j] + symbolcost as f32;
+                    length_array[j + ZOPFLI_MAX_MATCH] = ZOPFLI_MAX_MATCH as u16;
+                    dist_array[j + ZOPFLI_MAX_MATCH] = 1;
+                    i += 1;
+                    j += 1;
+                    h.update(arr, i);
+                }
             }
         }
 
@@ -426,6 +448,10 @@ fn get_best_lengths<F: Fn(usize, u16) -> f64, C: Cache>(
             &mut Some(sublen.as_mut_slice()),
             stop,
         )?;
+        debug_assert!(
+            !skip_hash || longest_match.from_cache || inend - i < crate::util::ZOPFLI_MIN_MATCH,
+            "cached iteration missed MatchCache and queried stale ZopfliHash at pos {i}"
+        );
         work += steps;
         if work >= STOP_WORK_BUDGET {
             stop.check()?;
@@ -554,6 +580,7 @@ fn lz77_optimal_run<F: Fn(usize, u16) -> f64, C: Cache>(
         length_array,
         dist_array,
         sublen,
+        None,
         skip_hash,
         stop,
     )?;
@@ -639,37 +666,37 @@ pub fn lz77_optimal<C: Cache>(
 
     /* Initial run. */
     let greedy_complete = currentstore.greedy(lmc, in_data, instart, inend, stop)?;
+    if !greedy_complete {
+        return Ok(OptimalParses {
+            best: currentstore,
+            standard: None,
+            fully_optimized: false,
+        });
+    }
     let mut stats = SymbolStats::default();
     stats.get_statistics(&currentstore);
 
-    // Scratch buffer for Huffman code length calculation (reused for milestone RLE
-    // and per-iteration block size calculation)
+    // Scratch buffer for Huffman code length calculation
     let mut huffman_scratch = HuffmanScratch::new();
 
-    // Seed outputstore with the greedy result so that even zero completed
-    // squeeze iterations returns valid output on budget exhaustion.
+    // Seed outputstore with the greedy result ONLY as a zero-iteration timeout
+    // fallback. Start `standard_best = f64::INFINITY` (and `bestcost = f64::INFINITY`
+    // in standard mode) so iteration 0 always updates outputstore/beststats,
+    // matching upstream Zopfli byte-for-byte.
     outputstore.clone_from(&currentstore);
     let mut standard = keep_standard.then(|| currentstore.clone());
-    // Seed bestcost with enhanced cost model for consistent comparison
-    let mut bestcost = calculate_block_size_dynamic_with_scratch(
-        &currentstore,
-        0,
-        currentstore.size(),
-        enhanced,
-        &mut huffman_scratch,
-    );
-
-    let mut standard_best = if enhanced {
+    let mut bestcost = if enhanced {
         calculate_block_size_dynamic_with_scratch(
             &currentstore,
             0,
             currentstore.size(),
-            false,
+            true,
             &mut huffman_scratch,
         )
     } else {
-        bestcost
+        f64::INFINITY
     };
+    let mut standard_best = f64::INFINITY;
 
     let mut h = ZopfliHash::new();
     let mut costs = Vec::with_capacity(inend - instart + 1);
@@ -677,8 +704,9 @@ pub fn lz77_optimal<C: Cache>(
     let mut dist_array = Vec::new();
     let mut sublen = Vec::new();
     let mut path_buf = Vec::new();
+    let mut skip_starts = Vec::new();
 
-    let mut beststats = SymbolStats::default();
+    let mut beststats = stats;
 
     let mut lastcost = 0.0;
     /* Try randomizing the costs a bit once the size stabilizes. */
@@ -720,6 +748,7 @@ pub fn lz77_optimal<C: Cache>(
             &mut length_array,
             &mut dist_array,
             &mut sublen,
+            Some(&mut skip_starts),
             skip_hash,
             stop,
         ) {
@@ -808,6 +837,7 @@ pub fn lz77_optimal<C: Cache>(
                     &mut length_array,
                     &mut dist_array,
                     &mut sublen,
+                    Some(&mut skip_starts),
                     lmc.is_sublen_complete(),
                     stop,
                 ) {

@@ -688,30 +688,20 @@ fn calculate_block_symbol_size(
     }
 }
 
-/// Encodes the Huffman tree and returns how many bits its encoding takes; only returns the size
-/// and runs faster.
-#[allow(clippy::too_many_arguments)]
-fn encode_tree_no_output_with_scratch(
+/// Pre-split contiguous runs of combined litlen+dist code lengths and compute
+/// a 5-bit `useful` mask of RLE flags `(use_16, use_17, use_18, fuse_7, fuse_8)`
+/// that can affect the RLE encoding of these lengths.
+///
+/// Matches `encode_tree`'s exact RLE rules, including `use_16` applying to
+/// residual runs of `0` when `use_17`/`use_18` are disabled or leave 4..=10
+/// trailing zeroes.
+fn build_tree_runs(
     ll_lengths: &[u32],
     d_lengths: &[u32],
-    use_16: bool,
-    use_17: bool,
-    use_18: bool,
-    fuse_7: bool,
-    fuse_8: bool,
-    scratch: &mut HuffmanScratch,
-) -> usize {
+    runs: &mut [(u8, usize); ZOPFLI_NUM_LL + ZOPFLI_NUM_D],
+) -> (usize, u8) {
     let mut hlit = 29; /* 286 - 257 */
-    let mut hdist = 29; /* 32 - 1, but gzip does not like hdist > 29.*/
-
-    let mut clcounts = [0; 19];
-    /* The order in which code length code lengths are encoded as per deflate. */
-    let order = [
-        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-    ];
-    let mut result_size = 0;
-
-    /* Trim zeros. */
+    let mut hdist = 29; /* 32 - 1, but gzip does not like hdist > 29. */
     while hlit > 0 && ll_lengths[257 + hlit - 1] == 0 {
         hlit -= 1;
     }
@@ -719,53 +709,95 @@ fn encode_tree_no_output_with_scratch(
         hdist -= 1;
     }
     let hlit2 = hlit + 257;
+    let lld_total = hlit2 + hdist + 1;
 
-    let lld_total = hlit2 + hdist + 1; /* Total amount of literal, length, distance codes. */
-
-    let mut i = 0;
-
+    let mut num_runs = 0usize;
+    let mut useful = 0u8;
+    let mut i = 0usize;
     while i < lld_total {
-        /* This is an encoding of a huffman tree, so now the length is a symbol */
         let symbol = if i < hlit2 {
             ll_lengths[i]
         } else {
             d_lengths[i - hlit2]
         } as u8;
-
-        let mut count = 1;
-        if use_16 || (symbol == 0 && (use_17 || use_18)) {
-            let mut j = i + 1;
-            let mut symbol_calc = if j < hlit2 {
+        let mut j = i + 1;
+        while j < lld_total {
+            let next = if j < hlit2 {
                 ll_lengths[j]
             } else {
                 d_lengths[j - hlit2]
             } as u8;
-
-            while j < lld_total && symbol == symbol_calc {
-                count += 1;
-                j += 1;
-                symbol_calc = if j < hlit2 {
-                    ll_lengths[j]
-                } else {
-                    d_lengths[j - hlit2]
-                } as u8;
+            if next != symbol {
+                break;
+            }
+            j += 1;
+        }
+        let run = j - i;
+        runs[num_runs] = (symbol, run);
+        num_runs += 1;
+        if run >= 4 {
+            // `use_16` can apply to any symbol (including 0 when 17/18 are off
+            // or leave 4..=10 zeroes).
+            useful |= 1;
+        }
+        if symbol == 0 {
+            if run >= 3 {
+                useful |= 1 << 1;
+            }
+            if run >= 11 {
+                useful |= 1 << 2;
+            }
+            if run == 7 || (run >= 145 && run % 138 == 7) {
+                useful |= 1 << 3;
+            }
+            if run == 8 || (run >= 146 && run % 138 == 8) {
+                useful |= 1 << 4;
+            }
+        } else {
+            if run == 7 {
+                useful |= 1 << 3;
+            }
+            if run == 8 {
+                useful |= 1 << 4;
             }
         }
+        i = j;
+    }
+    (num_runs, useful)
+}
 
-        i += count - 1;
+/// Encodes pre-split code-length runs and returns the exact header size in bits.
+#[allow(clippy::too_many_arguments)]
+fn encode_tree_no_output_runs(
+    runs: &[(u8, usize)],
+    use_16: bool,
+    use_17: bool,
+    use_18: bool,
+    fuse_7: bool,
+    fuse_8: bool,
+    scratch: &mut HuffmanScratch,
+) -> usize {
+    let mut clcounts = [0usize; 19];
+    /* The order in which code length code lengths are encoded as per deflate. */
+    const ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+
+    for &(symbol, run) in runs {
+        let mut count = run;
 
         /* Repetitions of zeroes */
         if symbol == 0 && count >= 3 {
             if use_18 {
                 while count >= 11 {
-                    let count2 = if count > 138 { 138 } else { count };
+                    let count2 = count.min(138);
                     clcounts[18] += 1;
                     count -= count2;
                 }
             }
             if use_17 {
                 while count >= 3 {
-                    let count2 = if count > 10 { 10 } else { count };
+                    let count2 = count.min(10);
                     clcounts[17] += 1;
                     count -= count2;
                 }
@@ -787,7 +819,7 @@ fn encode_tree_no_output_with_scratch(
                 count = 0;
             } else {
                 while count >= 3 {
-                    let count2 = if count > 6 { 6 } else { count };
+                    let count2 = count.min(6);
                     clcounts[16] += 1;
                     count -= count2;
                 }
@@ -796,10 +828,6 @@ fn encode_tree_no_output_with_scratch(
 
         /* No or insufficient repetition */
         clcounts[symbol as usize] += count;
-        while count > 0 {
-            count -= 1;
-        }
-        i += 1;
     }
 
     let mut clcl = [0u32; 19];
@@ -807,12 +835,11 @@ fn encode_tree_no_output_with_scratch(
 
     let mut hclen = 15;
     /* Trim zeros. */
-    while hclen > 0 && clcounts[order[hclen + 4 - 1]] == 0 {
+    while hclen > 0 && clcounts[ORDER[hclen + 4 - 1]] == 0 {
         hclen -= 1;
     }
 
-    result_size += 14; /* hlit, hdist, hclen bits */
-    result_size += (hclen + 4) * 3; /* clcl bits */
+    let mut result_size = 14 + (hclen + 4) * 3;
     for i in 0..19 {
         result_size += clcl[i] as usize * clcounts[i];
     }
@@ -822,29 +849,6 @@ fn encode_tree_no_output_with_scratch(
     result_size += clcounts[18] * 7;
 
     result_size
-}
-
-/// Encodes the Huffman tree and returns how many bits its encoding takes; only returns the size
-/// and runs faster. Non-scratch version for callers outside the hot path.
-fn encode_tree_no_output(
-    ll_lengths: &[u32],
-    d_lengths: &[u32],
-    use_16: bool,
-    use_17: bool,
-    use_18: bool,
-    fuse_7: bool,
-    fuse_8: bool,
-) -> usize {
-    encode_tree_no_output_with_scratch(
-        ll_lengths,
-        d_lengths,
-        use_16,
-        use_17,
-        use_18,
-        fuse_7,
-        fuse_8,
-        &mut HuffmanScratch::new(),
-    )
 }
 
 /// Gives the exact size of the tree, in bits, as it will be encoded in DEFLATE.
@@ -857,56 +861,58 @@ fn calculate_tree_size_with_scratch(
     calculate_tree_sizes(ll_lengths, d_lengths, enhanced, scratch).1
 }
 
-/// Return the standard and enabled-mode header costs from the same trials.
+/// Return the standard and enabled-mode header costs from the same trials,
+/// skipping flag combinations whose RLE trigger never occurs in the lengths.
 fn calculate_tree_sizes(
     ll_lengths: &[u32],
     d_lengths: &[u32],
     enhanced: bool,
     scratch: &mut HuffmanScratch,
 ) -> (usize, usize) {
-    static TRUTH_TABLE: [(bool, bool, bool); 8] = [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (true, true, false),
-        (false, false, true),
-        (true, false, true),
-        (false, true, true),
-        (true, true, true),
-    ];
+    let mut runs = [(0u8, 0usize); ZOPFLI_NUM_LL + ZOPFLI_NUM_D];
+    let (num_runs, useful) = build_tree_runs(ll_lengths, d_lengths, &mut runs);
+    let runs = &runs[..num_runs];
 
     if enhanced {
-        // Search all 32 combinations: (use_16, use_17, use_18, fuse_7, fuse_8)
-        // fuse_7/fuse_8 are only meaningful when use_16 is true
         let mut standard = usize::MAX;
         let mut best = usize::MAX;
-        for &(use_16, use_17, use_18) in &TRUTH_TABLE {
-            let fuse_options: &[(bool, bool)] = if use_16 {
-                &[(false, false), (true, false), (false, true), (true, true)]
-            } else {
-                &[(false, false)]
-            };
-            for &(fuse_7, fuse_8) in fuse_options {
-                let size = encode_tree_no_output_with_scratch(
-                    ll_lengths, d_lengths, use_16, use_17, use_18, fuse_7, fuse_8, scratch,
-                );
-                if !fuse_7 && !fuse_8 {
-                    standard = standard.min(size);
-                }
-                best = best.min(size);
+        for bits in 0..32u8 {
+            if bits & !useful != 0 {
+                continue;
             }
+            let use_16 = bits & 1 != 0;
+            let fuse_7 = bits & 8 != 0;
+            let fuse_8 = bits & 16 != 0;
+            if (fuse_7 || fuse_8) && !use_16 {
+                continue;
+            }
+            let use_17 = bits & 2 != 0;
+            let use_18 = bits & 4 != 0;
+            let size =
+                encode_tree_no_output_runs(runs, use_16, use_17, use_18, fuse_7, fuse_8, scratch);
+            if !fuse_7 && !fuse_8 {
+                standard = standard.min(size);
+            }
+            best = best.min(size);
         }
         (standard, best)
     } else {
-        let best = TRUTH_TABLE
-            .iter()
-            .map(|&(use_16, use_17, use_18)| {
-                encode_tree_no_output_with_scratch(
-                    ll_lengths, d_lengths, use_16, use_17, use_18, false, false, scratch,
-                )
-            })
-            .min()
-            .unwrap_or(0);
+        let mut best = usize::MAX;
+        for bits in 0..8u8 {
+            if bits & !useful != 0 {
+                continue;
+            }
+            let size = encode_tree_no_output_runs(
+                runs,
+                bits & 1 != 0,
+                bits & 2 != 0,
+                bits & 4 != 0,
+                false,
+                false,
+                scratch,
+            );
+            best = best.min(size);
+        }
         (best, best)
     }
 }
@@ -1091,7 +1097,15 @@ fn add_dynamic_tree<W: Write>(
     let mut best_fuse_8 = false;
     let mut bestsize = usize::MAX;
 
+    let mut runs = [(0u8, 0usize); ZOPFLI_NUM_LL + ZOPFLI_NUM_D];
+    let (num_runs, useful) = build_tree_runs(ll_lengths, d_lengths, &mut runs);
+    let runs = &runs[..num_runs];
+    let mut scratch = HuffmanScratch::new();
+
     for i in 0..8u8 {
+        if i & !useful != 0 {
+            continue;
+        }
         let use_16 = i & 1 > 0;
         let use_17 = i & 2 > 0;
         let use_18 = i & 4 > 0;
@@ -1103,8 +1117,17 @@ fn add_dynamic_tree<W: Write>(
         };
 
         for &(fuse_7, fuse_8) in fuse_options {
-            let size = encode_tree_no_output(
-                ll_lengths, d_lengths, use_16, use_17, use_18, fuse_7, fuse_8,
+            if (fuse_7 && useful & (1 << 3) == 0) || (fuse_8 && useful & (1 << 4) == 0) {
+                continue;
+            }
+            let size = encode_tree_no_output_runs(
+                runs,
+                use_16,
+                use_17,
+                use_18,
+                fuse_7,
+                fuse_8,
+                &mut scratch,
             );
             if size < bestsize {
                 bestsize = size;
@@ -1681,6 +1704,15 @@ fn block_symbol_cost_from_counts(
     result as usize
 }
 
+/// Compute fixed-Huffman block size (including 3-bit header) from pre-computed
+/// symbol counts. Bit-exact with `calculate_block_size(..., BlockType::Fixed, _)`.
+pub(crate) fn calculate_fixed_block_size_from_frequencies(
+    ll_counts: &[usize; ZOPFLI_NUM_LL],
+    d_counts: &[usize; ZOPFLI_NUM_D],
+) -> f64 {
+    3.0 + block_symbol_cost_from_counts(ll_counts, d_counts, &FIXED_TREE_LL, &FIXED_TREE_D) as f64
+}
+
 /// Zero-allocation version of `calculate_block_size_auto_type`.
 pub fn calculate_block_size_auto_type_with_scratch(
     lz77: &Lz77Store,
@@ -1746,9 +1778,15 @@ fn choose_split_layout(
     scratch: &mut HuffmanScratch,
     stop: &dyn Stop,
 ) -> Result<f64, Error> {
+    if !check_cancelled(stop)? {
+        return Ok(phase_two_cost);
+    }
     let mut alternative = Vec::with_capacity(splitpoints.len());
     blocksplit_lz77(lz77, options.maximum_block_splits, &mut alternative, stop)
         .map_err(stop_to_error)?;
+    if !check_cancelled(stop)? {
+        return Ok(phase_two_cost);
+    }
 
     let mut last = 0;
     let mut alternate = 0.0;
@@ -1757,6 +1795,9 @@ fn choose_split_layout(
         .copied()
         .chain(core::iter::once(lz77.size()))
     {
+        if !check_cancelled(stop)? {
+            return Ok(phase_two_cost);
+        }
         alternate +=
             calculate_block_size_auto_type_with_scratch(lz77, last, end, options.enhanced, scratch);
         last = end;
@@ -1815,7 +1856,20 @@ fn blocksplit_attempt<W: Write>(
     let mut scratch = HuffmanScratch::new();
     let mut fully_optimized = true;
 
-    let parse = |(start, end): (usize, usize)| {
+    let parse = |(start, end): (usize, usize)| -> Result<crate::squeeze::OptimalParses, Error> {
+        if !check_cancelled(stop)? {
+            // Budget already expired in an earlier phase/block: skip match
+            // cache allocation and emit literals directly to finish quickly.
+            let mut store = Lz77Store::with_capacity(end - start);
+            for (pos, &b) in in_data.iter().enumerate().take(end).skip(start) {
+                store.lit_len_dist(u16::from(b), 0, pos);
+            }
+            return Ok(crate::squeeze::OptimalParses {
+                best: store,
+                standard: None,
+                fully_optimized: false,
+            });
+        }
         lz77_optimal(
             &mut ZopfliLongestMatchCache::new(end - start),
             in_data,
@@ -1830,16 +1884,18 @@ fn blocksplit_attempt<W: Write>(
         .map_err(stop_to_error)
     };
     let mut append = |i: usize, parsed: crate::squeeze::OptimalParses| -> Result<(), Error> {
-        check_cancelled(stop)?;
+        let within_budget = check_cancelled(stop)?;
         fully_optimized &= parsed.fully_optimized;
         let store = parsed.best;
-        totalcost += calculate_block_size_auto_type_with_scratch(
-            &store,
-            0,
-            store.size(),
-            options.enhanced,
-            &mut scratch,
-        );
+        if within_budget && npoints > 1 {
+            totalcost += calculate_block_size_auto_type_with_scratch(
+                &store,
+                0,
+                store.size(),
+                options.enhanced,
+                &mut scratch,
+            );
+        }
         debug_assert!(instart == inend || store.size() > 0);
         for (&item, &pos) in store.litlens.iter().zip(&store.pos) {
             lz77.append_store_item(item, pos as usize);
@@ -1848,13 +1904,15 @@ fn blocksplit_attempt<W: Write>(
             splitpoints.push(lz77.size());
         }
         if let (Some(store), Some((combined, points))) = (parsed.standard, &mut standard_layout) {
-            standard_cost += calculate_block_size_auto_type_with_scratch(
-                &store,
-                0,
-                store.size(),
-                options.enhanced,
-                &mut scratch,
-            );
+            if within_budget && npoints > 1 {
+                standard_cost += calculate_block_size_auto_type_with_scratch(
+                    &store,
+                    0,
+                    store.size(),
+                    options.enhanced,
+                    &mut scratch,
+                );
+            }
             for (&item, &pos) in store.litlens.iter().zip(&store.pos) {
                 combined.append_store_item(item, pos as usize);
             }
@@ -1883,7 +1941,7 @@ fn blocksplit_attempt<W: Write>(
         append(i, parse(range)?)?;
     }
 
-    if npoints > 1 {
+    if npoints > 1 && check_cancelled(stop)? {
         let cost = choose_split_layout(
             options,
             &lz77,
@@ -1894,6 +1952,7 @@ fn blocksplit_attempt<W: Write>(
         )?;
         if let Some((standard, mut standard_points)) = standard_layout
             && standard.litlens != lz77.litlens
+            && check_cancelled(stop)?
         {
             let alternate = choose_split_layout(
                 options,

@@ -1,5 +1,4 @@
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 use enough::{Stop, StopReason};
 
@@ -7,25 +6,188 @@ use enough::{Stop, StopReason};
 use log::{debug, log_enabled};
 
 use crate::{
-    cache::NoCache, deflate::calculate_block_size_auto_type_with_scratch,
-    katajainen::HuffmanScratch, lz77::Lz77Store,
+    cache::NoCache,
+    deflate::{calculate_block_cost_from_frequencies, calculate_fixed_block_size_from_frequencies},
+    katajainen::HuffmanScratch,
+    lz77::{LitLen, Lz77Store},
+    symbols::{get_dist_symbol, get_length_symbol},
+    util::{ZOPFLI_NUM_D, ZOPFLI_NUM_LL},
 };
+
+const SPLIT_CHUNK: usize = 64;
+
+/// Precomputed symbol arrays and chunked prefix-sum histograms for O(CHUNK)
+/// exact range queries during block splitting (bit-exact with
+/// `Lz77Store::get_histogram`, avoiding O(len) scans on sub-864-item blocks).
+struct SplitHistograms {
+    ll_sym: Vec<u16>,
+    d_sym: Vec<u16>,
+    byte_pos: Vec<usize>,
+    ll_prefix: Vec<u32>,
+    d_prefix: Vec<u32>,
+}
+
+impl SplitHistograms {
+    fn build(store: &Lz77Store, stop: Option<&dyn Stop>) -> Result<Self, StopReason> {
+        const NO_DIST: u16 = u16::MAX;
+        let n = store.size();
+        let mut ll_sym = Vec::with_capacity(n);
+        let mut d_sym = Vec::with_capacity(n);
+        let mut byte_pos = Vec::with_capacity(n + 1);
+        byte_pos.push(0);
+        let mut total_bytes = 0usize;
+
+        for batch in store.litlens.chunks(1 << 18) {
+            stop.check()?;
+            for &litlen in batch {
+                match litlen {
+                    LitLen::Literal(lit) => {
+                        ll_sym.push(lit);
+                        d_sym.push(NO_DIST);
+                    }
+                    LitLen::LengthDist(len, dist) => {
+                        ll_sym.push(get_length_symbol(len as usize) as u16);
+                        d_sym.push(get_dist_symbol(dist));
+                    }
+                }
+                total_bytes += litlen.size();
+                byte_pos.push(total_bytes);
+            }
+        }
+
+        let num_chunks = n / SPLIT_CHUNK + 1;
+        let mut ll_prefix = vec![0u32; (num_chunks + 1) * ZOPFLI_NUM_LL];
+        let mut d_prefix = vec![0u32; (num_chunks + 1) * ZOPFLI_NUM_D];
+        let mut ll_running = [0u32; ZOPFLI_NUM_LL];
+        let mut d_running = [0u32; ZOPFLI_NUM_D];
+
+        for c in 0..num_chunks {
+            if c & 1023 == 0 {
+                stop.check()?;
+            }
+            let start = c * SPLIT_CHUNK;
+            let end = (start + SPLIT_CHUNK).min(n);
+            for i in start..end {
+                ll_running[ll_sym[i] as usize] += 1;
+                if d_sym[i] != NO_DIST {
+                    d_running[d_sym[i] as usize] += 1;
+                }
+            }
+            let offset_ll = (c + 1) * ZOPFLI_NUM_LL;
+            ll_prefix[offset_ll..offset_ll + ZOPFLI_NUM_LL].copy_from_slice(&ll_running);
+            let offset_d = (c + 1) * ZOPFLI_NUM_D;
+            d_prefix[offset_d..offset_d + ZOPFLI_NUM_D].copy_from_slice(&d_running);
+        }
+
+        Ok(Self {
+            ll_sym,
+            d_sym,
+            byte_pos,
+            ll_prefix,
+            d_prefix,
+        })
+    }
+
+    fn histogram(
+        &self,
+        lstart: usize,
+        lend: usize,
+        ll_counts: &mut [usize; ZOPFLI_NUM_LL],
+        d_counts: &mut [usize; ZOPFLI_NUM_D],
+    ) {
+        const NO_DIST: u16 = u16::MAX;
+        ll_counts.fill(0);
+        d_counts.fill(0);
+
+        let chunk_start = lstart.div_ceil(SPLIT_CHUNK);
+        let chunk_end = lend / SPLIT_CHUNK;
+
+        if chunk_start <= chunk_end {
+            let cs = chunk_start * ZOPFLI_NUM_LL;
+            let ce = chunk_end * ZOPFLI_NUM_LL;
+            for s in 0..ZOPFLI_NUM_LL {
+                ll_counts[s] = (self.ll_prefix[ce + s] - self.ll_prefix[cs + s]) as usize;
+            }
+            let ds = chunk_start * ZOPFLI_NUM_D;
+            let de = chunk_end * ZOPFLI_NUM_D;
+            for s in 0..ZOPFLI_NUM_D {
+                d_counts[s] = (self.d_prefix[de + s] - self.d_prefix[ds + s]) as usize;
+            }
+
+            for i in lstart..(chunk_start * SPLIT_CHUNK).min(lend) {
+                ll_counts[self.ll_sym[i] as usize] += 1;
+                let d = self.d_sym[i];
+                if d != NO_DIST {
+                    d_counts[d as usize] += 1;
+                }
+            }
+            for i in (chunk_end * SPLIT_CHUNK)..lend {
+                ll_counts[self.ll_sym[i] as usize] += 1;
+                let d = self.d_sym[i];
+                if d != NO_DIST {
+                    d_counts[d as usize] += 1;
+                }
+            }
+        } else {
+            for i in lstart..lend {
+                ll_counts[self.ll_sym[i] as usize] += 1;
+                let d = self.d_sym[i];
+                if d != NO_DIST {
+                    d_counts[d as usize] += 1;
+                }
+            }
+        }
+
+        ll_counts[256] = 1; // End symbol.
+    }
+
+    fn estimate_cost(
+        &self,
+        lstart: usize,
+        lend: usize,
+        ll_counts: &mut [usize; ZOPFLI_NUM_LL],
+        d_counts: &mut [usize; ZOPFLI_NUM_D],
+        scratch: &mut HuffmanScratch,
+    ) -> f64 {
+        let length = self.byte_pos[lend] - self.byte_pos[lstart];
+        let rem = length % 65535;
+        let blocks = length / 65535 + usize::from(rem > 0);
+        let uncompressedcost = (blocks * 5 * 8 + length * 8) as f64;
+
+        self.histogram(lstart, lend, ll_counts, d_counts);
+        let fixedcost = if self.ll_sym.len() > 1000 {
+            uncompressedcost
+        } else {
+            calculate_fixed_block_size_from_frequencies(ll_counts, d_counts)
+        };
+        let dyncost = calculate_block_cost_from_frequencies(ll_counts, d_counts, false, scratch).0;
+        uncompressedcost.min(fixedcost).min(dyncost)
+    }
+}
 
 /// Finds minimum of function `f(i)` where `i` is of type `usize`, `f(i)` is of type
 /// `f64`, `i` is in range `start-end` (excluding `end`).
 /// Returns the index to the minimum and the minimum value.
-fn find_minimum<F: Fn(usize) -> f64>(f: F, start: usize, end: usize) -> (usize, f64) {
+fn find_minimum<F: FnMut(usize) -> f64>(
+    mut f: F,
+    start: usize,
+    end: usize,
+    stop: Option<&dyn Stop>,
+) -> Result<(usize, f64), StopReason> {
     if end - start < 1024 {
         let mut best = f64::INFINITY;
         let mut result = start;
-        for i in start..end {
+        for (n, i) in (start..end).enumerate() {
+            if n & 15 == 0 {
+                stop.check()?;
+            }
             let v = f(i);
             if v < best {
                 best = v;
                 result = i;
             }
         }
-        (result, best)
+        Ok((result, best))
     } else {
         /* Try to find minimum faster by recursively checking multiple points. */
         let mut start = start;
@@ -41,6 +203,7 @@ fn find_minimum<F: Fn(usize) -> f64>(f: F, start: usize, end: usize) -> (usize, 
             let mut best = f64::INFINITY;
             let multiplier = (end - start) / (NUM + 1);
             for i in 0..NUM {
+                stop.check()?;
                 p[i] = start + (i + 1) * multiplier;
                 vp[i] = f(p[i]);
                 if vp[i] < best {
@@ -58,24 +221,8 @@ fn find_minimum<F: Fn(usize) -> f64>(f: F, start: usize, end: usize) -> (usize, 
             pos = p[besti];
             lastbest = best;
         }
-        (pos, lastbest)
+        Ok((pos, lastbest))
     }
-}
-
-/// Returns estimated cost of a block in bits, using scratch buffers for zero-allocation.
-fn estimate_cost(
-    lz77: &Lz77Store,
-    lstart: usize,
-    lend: usize,
-    scratch: &RefCell<HuffmanScratch>,
-) -> f64 {
-    calculate_block_size_auto_type_with_scratch(
-        lz77,
-        lstart,
-        lend,
-        false,
-        &mut scratch.borrow_mut(),
-    )
 }
 
 /// Finds next block to try to split, the largest of the available ones.
@@ -170,13 +317,20 @@ pub fn blocksplit_lz77(
         return Ok(()); /* This code fails on tiny files. */
     }
 
+    let stop_opt = stop.may_stop().then_some(stop);
+    let histograms = match SplitHistograms::build(lz77, stop_opt) {
+        Ok(h) => h,
+        Err(StopReason::Cancelled) => return Err(StopReason::Cancelled),
+        Err(_) => return Ok(()),
+    };
+
     let mut numblocks = 1u32;
     let mut done = vec![0; lz77.size()];
     let mut lstart = 0;
     let mut lend = lz77.size();
-
-    // RefCell allows the Fn closure to borrow scratch mutably.
-    let scratch = RefCell::new(HuffmanScratch::new());
+    let mut scratch = HuffmanScratch::new();
+    let mut ll_counts = [0usize; ZOPFLI_NUM_LL];
+    let mut d_counts = [0usize; ZOPFLI_NUM_D];
 
     // `maxblocks == 0` means "no limit" (matches upstream Zopfli and the
     // documented contract): keep splitting until `find_largest_splittable_block`
@@ -184,24 +338,31 @@ pub fn blocksplit_lz77(
     // guarantees termination. (Previously `maxblocks != 0 &&` inverted this so
     // `0` produced *no* splitting; non-zero `maxblocks` is unaffected.)
     while maxblocks == 0 || numblocks < u32::from(maxblocks) {
-        match stop.check() {
+        match stop_opt.check() {
             Ok(()) => {}
             Err(StopReason::Cancelled) => return Err(StopReason::Cancelled),
             Err(_) => break,
         }
         debug_assert!(lstart < lend);
-        let find_minimum_result = find_minimum(
-            |i| estimate_cost(lz77, lstart, i, &scratch) + estimate_cost(lz77, i, lend, &scratch),
+        let (llpos, splitcost) = match find_minimum(
+            |i| {
+                histograms.estimate_cost(lstart, i, &mut ll_counts, &mut d_counts, &mut scratch)
+                    + histograms.estimate_cost(i, lend, &mut ll_counts, &mut d_counts, &mut scratch)
+            },
             lstart + 1,
             lend,
-        );
-        let llpos = find_minimum_result.0;
-        let splitcost = find_minimum_result.1;
+            stop_opt,
+        ) {
+            Ok(v) => v,
+            Err(StopReason::Cancelled) => return Err(StopReason::Cancelled),
+            Err(_) => break,
+        };
 
         debug_assert!(llpos > lstart);
         debug_assert!(llpos < lend);
 
-        let origcost = estimate_cost(lz77, lstart, lend, &scratch);
+        let origcost =
+            histograms.estimate_cost(lstart, lend, &mut ll_counts, &mut d_counts, &mut scratch);
 
         if splitcost > origcost || llpos == lstart + 1 || llpos == lend {
             done[lstart] = 1;
@@ -324,5 +485,56 @@ mod tests {
         );
         // `maxblocks=1` caps at a single block (no split points).
         assert!(sp_one.is_empty(), "maxblocks=1 means one block (no splits)");
+    }
+
+    /// `find_minimum` must poll `stop` inside its `< 1024` exhaustive scan and
+    /// abort immediately on `Cancelled` rather than scanning an entire block
+    /// unpolled.
+    #[test]
+    fn blocksplit_polls_inside_find_minimum() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use enough::{Stop, StopReason};
+
+        struct CancelAt {
+            limit: usize,
+            calls: AtomicUsize,
+        }
+        impl Stop for CancelAt {
+            fn check(&self) -> Result<(), StopReason> {
+                let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+                if n >= self.limit {
+                    Err(StopReason::Cancelled)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        // Small enough (<1024 LZ77 items) to enter the exhaustive branch of
+        // `find_minimum` on the very first split attempt.
+        let mut data = Vec::with_capacity(800);
+        data.extend((0..400u32).map(|i| ((i * 37 + 11) & 0xFF) as u8));
+        data.extend((0..400u32).map(|i| ((i * 73 + 5) & 0xFF) as u8));
+
+        let mut store = crate::lz77::Lz77Store::with_capacity(data.len());
+        store
+            .greedy(
+                &mut crate::cache::NoCache,
+                &data,
+                0,
+                data.len(),
+                &enough::Unstoppable,
+            )
+            .unwrap();
+        assert!(store.size() > 200 && store.size() < 1024);
+
+        let stop = CancelAt {
+            limit: 10,
+            calls: AtomicUsize::new(0),
+        };
+        let mut sp = Vec::new();
+        let res = super::blocksplit_lz77(&store, 15, &mut sp, &stop);
+        assert_eq!(res, Err(StopReason::Cancelled));
+        assert_eq!(stop.calls.load(Ordering::Relaxed), 10);
     }
 }
