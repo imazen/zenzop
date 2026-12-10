@@ -9,6 +9,7 @@ use crate::{CompressResult, DeflateEncoder, Error, Options, Write};
 /// The caveats about short writes in [`DeflateEncoder`]s carry over to `ZlibEncoder`s:
 /// for best performance and compression, it is best to avoid them. One way to ensure
 /// this is to use the [`new_buffered`](ZlibEncoder::new_buffered) method.
+#[cfg_attr(not(feature = "std"), allow(rustdoc::broken_intra_doc_links))]
 pub struct ZlibEncoder<W: Write, S: Stop = enough::Unstoppable> {
     deflate_encoder: Option<DeflateEncoder<W, S>>,
     adler_hasher: zenflate::Adler32Hasher,
@@ -99,7 +100,7 @@ impl<W: Write, S: Stop> ZlibEncoder<W, S> {
 
         result
             .inner
-            .write_all(&self.adler_hasher.finish().to_be_bytes())?;
+            .write_all(&self.adler_hasher.finalize().to_be_bytes())?;
 
         Ok(Some(result))
     }
@@ -139,7 +140,7 @@ impl<W: Write, S: Stop> Write for ZlibEncoder<W, S> {
             .unwrap()
             .write(buf)
             .inspect(|&bytes_written| {
-                self.adler_hasher.write(&buf[..bytes_written]);
+                self.adler_hasher.update(&buf[..bytes_written]);
             })
     }
 

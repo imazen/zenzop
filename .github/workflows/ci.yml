@@ -3,8 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   # `github.head_ref` is set ONLY on pull_request events. On a push it is
@@ -23,6 +25,7 @@ env:
 jobs:
   test:
     name: Test (${{ matrix.name }})
+    if: github.repository_owner == 'imazen'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -39,7 +42,7 @@ jobs:
           - name: Windows arm64
             os: windows-11-arm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run tests (default features)
@@ -52,9 +55,10 @@ jobs:
 
   i686:
     name: Test (Linux i686)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: i686-unknown-linux-gnu
@@ -69,9 +73,10 @@ jobs:
 
   wasm:
     name: WASM check
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip1
@@ -83,32 +88,37 @@ jobs:
 
   clippy:
     name: Clippy
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Verify packaged crate
+        run: cargo package --locked
 
   fmt:
     name: Format
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: cargo fmt -p zenzop -- --check
 
   msrv:
     name: MSRV
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-hack
       - uses: Swatinem/rust-cache@v2

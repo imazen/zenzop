@@ -27,7 +27,7 @@ With `enhanced` mode enabled, zenzop applies optimizations derived from [ECT](ht
 
 ```toml
 [dependencies]
-zenzop = "0.4.2"
+zenzop = "0.4.3"
 ```
 
 ```rust
@@ -40,6 +40,11 @@ assert!(!compressed.is_empty());
 ```
 
 `compress` is the one-call entry point: pick a `Format` (`Gzip`, `Zlib`, or raw `Deflate`), pass any `Read` source and `Write` sink, and zenzop streams the optimized output. For finer control — enhanced mode, iteration count, cancellation — use the `Options` fields and streaming encoders documented below.
+
+## Status
+
+- **Imazen Support:** Tier 3 — Best-Effort / Niche (`0.x`, breaking API changes happen only in `0.N` minor bumps; see [`CHANGELOG.md`](https://github.com/imazen/zenzop/blob/main/CHANGELOG.md)). Verified across x86-64, ARM64, i686, and WebAssembly against upstream Zopfli golden masters.
+- **When to reach for something else:** `zenzop` is compress-only and built for Zopfli byte-parity or offline archival squeezing. For general-purpose compression + decompression, fast levels, streaming inflate, or soft time budgets, use [`zenflate`](https://crates.io/crates/zenflate).
 
 ## Features
 
@@ -199,9 +204,17 @@ This is a fork of [google/zopfli](https://github.com/google/zopfli) (Apache-2.0)
 
 Forked from [zopfli-rs/zopfli](https://github.com/zopfli-rs/zopfli), Carol Nichols' well-maintained Rust reimplementation of Zopfli (Lode Vandevenne and Jyrki Alakuijala). Enhanced-mode optimizations are derived from [ECT](https://github.com/fhanau/Efficient-Compression-Tool) (Efficient Compression Tool) by Felix Hanau. Thanks to both projects — zenzop builds directly on their work.
 
+### Production Supply Chain
+
+Non-dev default (`[dependencies]`) graph: **14 crates** (3 direct, 11 transitive) — dev/test/bench dependencies excluded.
+
+- **Imazen-maintained (7):** [`enough`](https://crates.io/crates/enough) (sole dependency in `no_std`), [`zenflate`](https://crates.io/crates/zenflate) (SIMD Adler-32/CRC-32 checksums only, behind `gzip`/`zlib`); transitive: `archmage`, `archmage-macros`, `how-far`, `magetypes`, `winarm-cpufeatures`.
+- **Audited external (7):** [`log`](https://crates.io/crates/log) (official Rust logging facade, optional via `std`), `safe_unaligned_simd` (transitive via `zenflate/simd`), and dtolnay compile-time proc-macro crates (`proc-macro2`, `quote`, `rustversion`, `syn`, `unicode-ident`). Enabling the optional `parallel` feature adds `rayon`.
+- Zero C dependencies, zero build scripts in `zenzop`.
+
 ### AI-generated code notice
 
-Developed with Claude (Anthropic). Not all code has been manually reviewed; review critical paths before production use.
+Developed with AI coding assistance. Not all code has been manually line-reviewed; review critical paths before production use.
 
 ## Part of the Imazen Ecosystem
 

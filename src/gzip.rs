@@ -9,6 +9,7 @@ use crate::{CompressResult, DeflateEncoder, Error, Options, Write};
 /// The caveats about short writes in [`DeflateEncoder`]s carry over to `GzipEncoder`s:
 /// for best performance and compression, it is best to avoid them. One way to ensure
 /// this is to use the [`new_buffered`](GzipEncoder::new_buffered) method.
+#[cfg_attr(not(feature = "std"), allow(rustdoc::broken_intra_doc_links))]
 pub struct GzipEncoder<W: Write, S: Stop = enough::Unstoppable> {
     deflate_encoder: Option<DeflateEncoder<W, S>>,
     crc32_hasher: zenflate::Crc32Hasher,

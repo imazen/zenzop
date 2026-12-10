@@ -86,6 +86,7 @@ impl<W> CompressResult<W> {
 /// encoder.finish().unwrap();
 /// assert!(!compressed.is_empty());
 /// ```
+#[cfg_attr(not(feature = "std"), allow(rustdoc::broken_intra_doc_links))]
 pub struct DeflateEncoder<W: Write, S: Stop = enough::Unstoppable> {
     options: Options,
     have_chunk: bool,
