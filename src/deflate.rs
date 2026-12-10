@@ -19,6 +19,7 @@ use crate::{
     Error, Options, Write,
     blocksplitter::{blocksplit, blocksplit_lz77},
     cache::ZopfliLongestMatchCache,
+    encoder_failed_error,
     iter::ToFlagLastIterator,
     katajainen::{HuffmanScratch, length_limited_code_lengths, length_limited_code_lengths_into},
     lz77::{LitLen, Lz77Store},
@@ -93,6 +94,7 @@ pub struct DeflateEncoder<W: Write, S: Stop = enough::Unstoppable> {
     bitwise_writer: Option<BitwiseWriter<W>>,
     stop: S,
     fully_optimized: bool,
+    failed: bool,
 }
 
 impl<W: Write> DeflateEncoder<W> {
@@ -107,6 +109,7 @@ impl<W: Write> DeflateEncoder<W> {
             bitwise_writer: Some(BitwiseWriter::new(sink)),
             stop: enough::Unstoppable,
             fully_optimized: true,
+            failed: false,
         }
     }
 
@@ -137,6 +140,7 @@ impl<W: Write, S: Stop> DeflateEncoder<W, S> {
             bitwise_writer: Some(BitwiseWriter::new(sink)),
             stop,
             fully_optimized: true,
+            failed: false,
         }
     }
 
@@ -214,11 +218,22 @@ impl<W: Write, S: Stop> DeflateEncoder<W, S> {
         if self.bitwise_writer.is_none() {
             return Ok(None);
         }
+        if self.failed {
+            self.bitwise_writer = None;
+            return Err(encoder_failed_error());
+        }
 
-        self.compress_chunk(true)?;
+        if let Err(e) = self.compress_chunk(true) {
+            self.failed = true;
+            self.bitwise_writer = None;
+            return Err(e);
+        }
 
         let mut bitwise_writer = self.bitwise_writer.take().unwrap();
-        bitwise_writer.finish_partial_bits()?;
+        if let Err(e) = bitwise_writer.finish_partial_bits() {
+            self.failed = true;
+            return Err(e);
+        }
 
         Ok(Some(bitwise_writer.out))
     }
@@ -257,10 +272,18 @@ impl<W: Write, S: Stop> core::fmt::Debug for DeflateEncoder<W, S> {
 
 impl<W: Write, S: Stop> Write for DeflateEncoder<W, S> {
     fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+        if self.failed {
+            return Err(encoder_failed_error());
+        }
+
         // Any previous chunk is known to be non-last at this point,
         // so compress it now
-        if self.have_chunk {
-            self.compress_chunk(false)?;
+        if self.have_chunk
+            && let Err(e) = self.compress_chunk(false)
+        {
+            self.failed = true;
+            self.have_chunk = false;
+            return Err(e);
         }
 
         // Set the chunk to be used for the next compression operation
@@ -277,7 +300,9 @@ impl<W: Write, S: Stop> Write for DeflateEncoder<W, S> {
 
 impl<W: Write, S: Stop> Drop for DeflateEncoder<W, S> {
     fn drop(&mut self) {
-        self.__finish().ok();
+        if !self.failed {
+            self.__finish().ok();
+        }
     }
 }
 
@@ -1903,22 +1928,29 @@ fn blocksplit_attempt<W: Write>(
         if i + 1 < ranges.len() {
             splitpoints.push(lz77.size());
         }
-        if let (Some(store), Some((combined, points))) = (parsed.standard, &mut standard_layout) {
-            if within_budget && npoints > 1 {
-                standard_cost += calculate_block_size_auto_type_with_scratch(
-                    &store,
-                    0,
-                    store.size(),
-                    options.enhanced,
-                    &mut scratch,
-                );
+        if let Some(store) = parsed.standard {
+            if let Some((combined, points)) = &mut standard_layout {
+                if within_budget && npoints > 1 {
+                    standard_cost += calculate_block_size_auto_type_with_scratch(
+                        &store,
+                        0,
+                        store.size(),
+                        options.enhanced,
+                        &mut scratch,
+                    );
+                }
+                for (&item, &pos) in store.litlens.iter().zip(&store.pos) {
+                    combined.append_store_item(item, pos as usize);
+                }
+                if i + 1 < ranges.len() {
+                    points.push(combined.size());
+                }
             }
-            for (&item, &pos) in store.litlens.iter().zip(&store.pos) {
-                combined.append_store_item(item, pos as usize);
-            }
-            if i + 1 < ranges.len() {
-                points.push(combined.size());
-            }
+        } else {
+            // Any block without a standard parse makes the combined standard
+            // layout incomplete; discard it so it cannot be selected even under
+            // a non-monotonic Stop token.
+            standard_layout = None;
         }
         Ok(())
     };

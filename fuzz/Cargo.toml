@@ -1,0 +1,27 @@
+[package]
+name = "zenzop-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+arbitrary = { version = "1.4.2", features = ["derive"] }
+enough = "0.4.5"
+miniz_oxide = "0.9.1"
+zenflate = "0.4.1"
+zopfli = "0.8.3"
+
+[dependencies.zenzop]
+path = ".."
+features = ["gzip", "zlib", "std"]
+
+[[bin]]
+name = "fuzz_roundtrip"
+path = "fuzz_targets/fuzz_roundtrip.rs"
+test = false
+doc = false
+bench = false

@@ -98,6 +98,18 @@ fn stop_to_error(_reason: StopReason) -> Error {
     io::ErrorKind::Cancelled.into()
 }
 
+/// Error returned when an encoder method is called after an earlier fatal error.
+#[cfg(all(not(doc), feature = "std"))]
+fn encoder_failed_error() -> Error {
+    Error::other("encoder previously failed")
+}
+
+/// Error returned when an encoder method is called after an earlier fatal error.
+#[cfg(any(doc, not(feature = "std")))]
+fn encoder_failed_error() -> Error {
+    io::ErrorKind::Other.into()
+}
+
 /// Maximum number of squeeze iterations the encoder will actually run, regardless of
 /// what [`Options::iteration_count`] or [`Options::iterations_without_improvement`] is
 /// set to.
