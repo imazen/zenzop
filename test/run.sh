@@ -1,5 +1,5 @@
 #!/bin/bash -eu
-set -o pipefail
+set -euo pipefail
 
 # Clean output from previous runs
 rm -f test/data/*.gz
